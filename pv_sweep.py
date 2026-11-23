@@ -514,10 +514,12 @@ def scenario_objects(sc: Scenario, roof: dict) -> list:
                                      "Module Performance Name", "Heat Transfer Integration Mode",
                                      "Number of Series Strings in Parallel", "Number of Modules in Series"]))
         total_w += watts
+    # Register all PV generators in an ElectricLoadCenter:Generators list (each entry takes 5 fields)
     glist = ["PV_Generators"]
     for gname, _, _, watts in gens:
         glist += [gname, "Generator:Photovoltaic", round(watts, 1), "", ""]
     objs.append(IdfObject.build("ElectricLoadCenter:Generators", glist[:-2]))
+    # Add a fixed-efficiency DC-to-AC inverter and connect everything via DC distribution
     objs.append(IdfObject.build("ElectricLoadCenter:Inverter:Simple",
                                 ["PV_Inverter", "", "", 0, sc.inverter_eff],
                                 ["Name", "Availability Schedule Name", "Zone Name",
@@ -528,6 +530,7 @@ def scenario_objects(sc: Scenario, roof: dict) -> list:
                                 ["Name", "Generator List Name", "Generator Operation Scheme Type",
                                  "Demand Limit", "Track Schedule", "Track Meter",
                                  "Electrical Buss Type", "Inverter Name"]))
+    # Store final calculated sizing metrics back onto the Scenario instance for reporting
     sc.pv_area_m2 = total_area
     sc.rated_kw = total_w / 1000.0
     return objs
@@ -537,6 +540,7 @@ def scenario_objects(sc: Scenario, roof: dict) -> list:
 # 5. RUNNING ENERGYPLUS
 # =============================================================================
 def find_energyplus(user_path: str | None) -> str:
+    """ Locates the EnergyPlus executable via CLI override, system PATH, or standard install directories."""
     cands = [user_path] if user_path else []
     cands += [shutil.which("energyplus"), shutil.which("energyplus.exe")]
     for root in ("/usr/local", "/Applications", "C:\\", "/opt", str(Path.home())):
@@ -563,11 +567,12 @@ def run_one(exe: str, idf_text: str, epw: Path, rundir: Path) -> dict:
 # =============================================================================
 # 6. READING RESULTS
 # =============================================================================
-J_PER_KWH = 3.6e6
+J_PER_KWH = 3.6e6 # Conversion factor from Joules (EnergyPlus meter unit) to kWh
 
 
 def read_results(sql: Path) -> dict:
     con = sqlite3.connect(str(sql))
+    # EnvironmentType = 3 filters strictly to the annual weather-file run period (excluding sizing days)
     q = """
         SELECT rdd.Name, t.Month, t.Day, t.Hour, t.Minute, t.Interval, rd.Value
         FROM ReportData rd
@@ -585,8 +590,10 @@ def read_results(sql: Path) -> dict:
             continue
         annual[name] += val
         monthly[name][mo - 1] += val
+        # Convert interval energy (J) to average power (W) over the timestep duration (minutes)
         watts = val / (interval * 60.0) if interval else 0.0
         if watts > peak[name][0]:
+            # EnergyPlus timestamps mark the end of an interval (e.g., Hour 1, Min 60 = 01:00)
             h, m = (hr - 1, mi) if mi < 60 else (hr, 0)   # E+ stamps end of interval
             peak[name] = (watts, f"{mo:02d}/{dy:02d} {h:02d}:{m:02d}")
     con.close()
@@ -627,6 +634,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     wb = Workbook()
 
     # ---------------- Assumptions ----------------
+    # Editable parameter sheet; Results formulas dynamically reference cells in column B
     wa = wb.active
     wa.title = "Assumptions"
     wa["A1"] = "Assumptions - edit the blue values; every cost, GHG and baseline comparison updates."
@@ -635,7 +643,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     wa["A2"].font = Font(name=FONT, italic=True)
     for c, h in enumerate(["Key", "Value", "Unit", "Description", "Source"], 1):
         _style_header(wa.cell(row=3, column=c, value=h))
-    ref = {}
+    ref = {} # Maps assumption keys to absolute Excel cell references (e.g., 'Assumptions!$B$4')
     for r, (key, (val, unit, desc, src)) in enumerate(ASSUMPTIONS.items(), start=4):
         wa.cell(row=r, column=1, value=key)
         v = wa.cell(row=r, column=2, value=val)
@@ -656,10 +664,11 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
         wa.column_dimensions[col].width = wdt
 
     # ---------------- Results ----------------
+    # Primary comparison table inserted as the first tab (index 0)
     ws = wb.create_sheet("Results", 0)
     A = ref
-    # (id, group, header, kind, value-key or formula, number format, header note)
-    # Formulas reference other columns as [id] (this row) or [id@b] (baseline row).
+    # Column schema: (id, group, header, kind ['v'=value | 'f'=formula], key_or_tpl, num_fmt, header_note)
+    # Formula templates use [id] for current row and [id@b] for baseline row references.
     cols = [
         ("name", "Scenario", "Scenario", "v", "name", None, None),
         ("mount", "Scenario", "Mounting", "v", "mount", None, None),
@@ -733,15 +742,17 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
          "ElectricityPurchased:Facility"),
         ("dpkg", "Peaks", "Change in peak grid draw vs baseline (kW)", "f", "=[pkg]-[pkg@b]", FMT_2, None),
     ]
+    # Map each column ID to its Excel column letter (A, B, ..., AA, AB)
     letter = {c[0]: get_column_letter(i) for i, c in enumerate(cols, 1)}
     base_row = 3
 
     def expand(tpl: str, r: int) -> str:
+        """ Expands '[col_id]' and '[col_id@b]' tokens in formula templates into Excel cell references."""
         def sub(m):
             col, b = m.group(1), m.group(2)
             return f"{letter[col]}${base_row}" if b else f"{letter[col]}{r}"
         return re.sub(r"\[(\w+)(@b)?\]", sub, tpl)
-
+    # Row 1: Merge contiguous columns sharing a group name; Row 2: Individual column headers + cell notes
     prev, start = None, 1
     for i, c in enumerate(cols + [(None,) * 7], 1):
         grp = c[1]
@@ -758,6 +769,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
         _style_header(cell)
         if c[6]:
             cell.comment = Comment(c[6], "pv_sweep")
+    # Populate scenario rows (starting at base_row = 3) with raw values or expanded Excel formulas
     for n, rowdata in enumerate(rows):
         r = base_row + n
         for i, (cid, grp, h, kind, key, fmt, com) in enumerate(cols, 1):
@@ -769,6 +781,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
                 cell.number_format = fmt
             if n == 0:
                 cell.fill = BASE_FILL
+        # Set header row height, apply explicit/default column widths, freeze panes, and add footer legend
     ws.row_dimensions[2].height = 62
     widths = {"name": 44, "mount": 9, "model": 22, "ht": 22, "tilt": 7, "layout": 40}
     for c in cols:
@@ -779,6 +792,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
                   "Assumptions sheet; sources are on 'Notes & Citations'.").font = Font(name=FONT, italic=True)
 
     # ---------------- Monthly ----------------
+    # 12-month matrix (Jan-Dec + Annual Total) for key energy meters across all scenarios
     wm = wb.create_sheet("Monthly")
     months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     r = 1
@@ -806,9 +820,11 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     wm.freeze_panes = "B1"
 
     # ---------------- Notes & Citations ----------------
+    # Documents methodology, run metadata (IDF/EPW paths, EnergyPlus version), and literature citations
     wn = wb.create_sheet("Notes & Citations")
     wn["A1"] = "Notes & Citations"
     wn["A1"].font = Font(name=FONT, bold=True, size=12)
+    # 1. Literature & data source citations table with clickable hyperlinks
     r = 3
     wn.cell(row=r, column=1, value="Citations").font = Font(name=FONT, bold=True, size=11)
     r += 1
@@ -823,6 +839,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
         if url.startswith("http"):
             wn.cell(row=r, column=4).hyperlink = url
             wn.cell(row=r, column=4).font = Font(name=FONT, color="0563C1", underline="single")
+    # 2. Modeling methodology assumptions, conventions, and known EnergyPlus limitations
     r += 2
     wn.cell(row=r, column=1, value="Method notes").font = Font(name=FONT, bold=True, size=11)
     notes = [
@@ -858,6 +875,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
         cell.font = NORMAL
         cell.alignment = Alignment(wrap_text=True, vertical="top")
         wn.row_dimensions[r].height = 30
+    # 3. Simulation provenance metadata (input IDF, weather file, EnergyPlus binary, and timestamp)
     r += 2
     wn.cell(row=r, column=1, value="Run information").font = Font(name=FONT, bold=True, size=11)
     for k, v in [("Input IDF", meta["idf"]), ("Weather file", meta["epw"]), ("EnergyPlus", meta["exe"]),
@@ -869,6 +887,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
         wn.column_dimensions[col].width = wdt
 
     # ---------------- Run log ----------------
+    # Audit log capturing EnergyPlus execution status, warning counts, and severe/fatal errors per scenario
     wl = wb.create_sheet("Run log")
     for c, h in enumerate(["Scenario", "Status", "Warnings", "Severe / fatal messages", "Run folder"], 1):
         _style_header(wl.cell(row=1, column=c, value=h))
@@ -878,6 +897,7 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     for col, wdt in zip("ABCDE", (44, 10, 10, 90, 50)):
         wl.column_dimensions[col].width = wdt
 
+    # Force Excel to recalculate formulas on open, save the .xlsx, and populate cached <v> values
     wb.calculation.fullCalcOnLoad = True
     wb.save(out)
     write_cached_values(wb, out)
@@ -933,6 +953,8 @@ class _FormulaEvaluator:
 
     # --- tiny recursive-descent parser: returns closures so IF/IFERROR are lazy ---
     def evaluate(self, formula: str, sheet: str):
+        """ Lexes *formula* with _TOKEN, parses it into a tree of zero-argument thunks (closures),
+        and invokes the root closure to compute the final value."""
         toks, pos = [], 0
         while pos < len(formula):
             m = _TOKEN.match(formula, pos)
@@ -950,9 +972,11 @@ class _FormulaEvaluator:
         return node()
 
     def _peek(self):
+        """ Returns the current (kind, text) token without consuming it."""
         return self.toks[self.i] if self.i < len(self.toks) else (None, None)
 
     def _take(self, expected=None):
+        """ Consumes and returns the current token, optionally asserting its text value."""
         tok = self._peek()
         if expected and tok[1] != expected:
             raise ValueError(f"expected {expected!r}")
@@ -960,6 +984,7 @@ class _FormulaEvaluator:
         return tok
 
     def _cmp(self):
+        """ Parses comparison expressions (=, <>, <, >, <=, >=) at the lowest operator precedence."""
         left = self._add()
         ops = {"=": lambda a, b: a == b, "<>": lambda a, b: a != b, "<": lambda a, b: a < b,
                ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b}
@@ -970,6 +995,7 @@ class _FormulaEvaluator:
         return left
 
     def _add(self):
+        """ Parses left-associative addition (+) and subtraction (-) expressions."""
         node = self._mul()
         while self._peek()[1] in ("+", "-"):
             op = self._take()[1]
@@ -979,6 +1005,7 @@ class _FormulaEvaluator:
         return node
 
     def _mul(self):
+        """ Parses left-associative multiplication (*) and division (/) expressions."""
         node = self._unary()
         while self._peek()[1] in ("*", "/"):
             op = self._take()[1]
@@ -988,6 +1015,7 @@ class _FormulaEvaluator:
         return node
 
     def _unary(self):
+        """ Parses unary prefix operators (+ and -) before delegating to primary atoms."""
         if self._peek()[1] == "-":
             self._take()
             inner = self._unary()
@@ -997,6 +1025,7 @@ class _FormulaEvaluator:
         return self._primary()
 
     def _primary(self):
+        """ Parses atomic values: numeric/string literals, parenthesized expressions, cell/range refs, and function calls."""
         kind, text = self._take()
         if kind == "num":
             v = float(text)
@@ -1122,6 +1151,10 @@ def write_cached_values(wb, path: Path) -> int:
 # 8. MAIN
 # =============================================================================
 def main():
+    """ CLI entry point: parses command-line arguments, prepares the zero-PV baseline and
+    scenario IDFs, runs EnergyPlus simulations in parallel, and compiles the Excel workbook.
+    """
+    # 1. Parse command-line flags for input IDF/EPW files, parallelism, and output paths
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--idf", required=True, type=Path)
     ap.add_argument("--epw", type=Path)
@@ -1134,6 +1167,7 @@ def main():
     ap.add_argument("--list", action="store_true", help="Print scenarios and exit")
     args = ap.parse_args()
 
+    # 2. Load scenarios and strip any existing PV/load-center objects to build the baseline IDF
     scenarios = load_scenarios_csv(args.scenarios) if args.scenarios else default_scenarios()
     base_items, info = prepare_baseline(args.idf.read_text(encoding="utf-8", errors="replace"))
     for w in info["warnings"]:
@@ -1143,6 +1177,7 @@ def main():
     if info["removed"]:
         print(f"Removed {len(info['removed'])} PV / load-center / output objects for the baseline.")
 
+    # 3. Assemble (name, Scenario, idf_text) job tuples; skip scenarios that fail geometry/parameter checks
     jobs = [("Baseline (no PV)", None, write_idf(base_items))]
     for sc in scenarios:
         try:
@@ -1152,10 +1187,13 @@ def main():
             continue
         jobs.append((sc.name, sc, write_idf(base_items + objs)))
 
+    # Dry-run mode: print validated scenario summaries and exit before running EnergyPlus
     if args.list:
         for name, sc, _ in jobs:
             print(f"- {name}" + (f"  [{sc.rated_kw:.2f} kW, {sc.pv_area_m2:.1f} m2, {sc.layout_note}]" if sc else ""))
         return
+
+    # 4. Validate weather file, locate EnergyPlus binary, and execute simulations in parallel
     if not args.epw:
         sys.exit("--epw is required to run simulations")
 
@@ -1164,6 +1202,7 @@ def main():
     workdir.mkdir(parents=True, exist_ok=True)
     print(f"EnergyPlus: {exe}\nRunning {len(jobs)} simulations with {args.jobs} parallel jobs in {workdir}")
 
+    # Submit each scenario IDF to a worker thread in an isolated 'run_XXX' directory
     results = {}
     with cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs = {pool.submit(run_one, exe, text, args.epw.resolve(), workdir / f"run_{i:03d}"): (i, name)
@@ -1174,9 +1213,11 @@ def main():
             results[i] = res
             print(f"  [{'ok ' if res['ok'] else 'FAIL'}] {name}  ({res['warnings']} warnings)")
 
+    # Abort early if the baseline simulation failed (all relative comparisons depend on row 0)
     if not results[0]["ok"]:
         sys.exit(f"Baseline failed - see {workdir / 'run_000' / 'eplusout.err'}")
 
+    # 5. Parse SQLite outputs from every completed simulation into summary, monthly, and audit rows
     rows, monthly, log = [], [], []
     for i, (name, sc, _) in enumerate(jobs):
         res = results[i]
@@ -1217,11 +1258,13 @@ def main():
                         "purch": mk["ElectricityPurchased:Facility"],
                         "sold": mk["ElectricitySurplusSold:Facility"], "heat": mk["Heating:EnergyTransfer"]})
 
+    # 6. Write the multi-sheet Excel report with run provenance metadata
     build_workbook(rows, monthly, log, args.out,
                    {"idf": str(args.idf), "epw": str(args.epw), "exe": exe,
                     "date": datetime.date.today().isoformat()})
     print(f"\nWrote {args.out}  ({len(rows)} successful runs of {len(jobs)})")
 
+    # Remove successful simulation folders (unless --keep-runs is set), preserving failed runs for debugging
     if not args.keep_runs:
         for i, res in results.items():
             if res["ok"]:
