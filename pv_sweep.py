@@ -188,6 +188,7 @@ def default_scenarios() -> list[Scenario]:
 
 def load_scenarios_csv(path: Path) -> list[Scenario]:
     out = []
+    # Map each dataclass field name to its expected type annotation string
     types = {f.name: f.type for f in Scenario.__dataclass_fields__.values()}
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
@@ -195,6 +196,7 @@ def load_scenarios_csv(path: Path) -> list[Scenario]:
             for k, v in row.items():
                 k = (k or "").strip()
                 v = (v or "").strip()
+                # Skip blank columns, empty values, or columns not defined on Scenario
                 if not k or v == "" or k not in types:
                     continue
                 t = types[k]
@@ -211,6 +213,7 @@ def load_scenarios_csv(path: Path) -> list[Scenario]:
 class IdfObject:
     def __init__(self, text: str):
         self.text = text
+        # Strip inline '!' comments and trailing ';' before splitting comma-separated fields
         code = "\n".join(line.split("!", 1)[0] for line in text.splitlines())
         code = code.strip().rstrip(";")
         self.fields = [f.strip() for f in code.split(",")]
@@ -222,6 +225,7 @@ class IdfObject:
         for i, val in enumerate(fields):
             end = ";" if i == len(fields) - 1 else ","
             entry = f"    {val}{end}"
+            # Align inline field descriptions ('!-') to column 30 for clean IDF readability
             if comments and i < len(comments) and comments[i]:
                 entry = entry.ljust(29) + "!- " + comments[i]
             lines.append(entry)
@@ -240,6 +244,7 @@ def parse_idf(text: str) -> list:
             items.append("".join(between))
             between = []
         buf.append(line)
+        # Semicolon marks the end of an EnergyPlus object definition
         if ";" in code:
             items.append(IdfObject("".join(buf)))
             buf = []
@@ -253,7 +258,7 @@ def parse_idf(text: str) -> list:
 def write_idf(items: list) -> str:
     return "".join(i if isinstance(i, str) else i.text for i in items)
 
-
+# EnergyPlus object classes stripped when building the zero-PV baseline
 PV_CLASSES = {
     "generator:photovoltaic", "generator:pvwatts",
     "photovoltaicperformance:simple", "photovoltaicperformance:equivalentone-diode",
@@ -262,7 +267,7 @@ PV_CLASSES = {
     "electricloadcenter:inverter:simple", "electricloadcenter:inverter:pvwatts",
     "electricloadcenter:inverter:lookuptable", "electricloadcenter:inverter:functionofpower",
 }
-RACK_PREFIX = "PVRack_"
+RACK_PREFIX = "PVRack_" #Naming prefix used to identify and clean up existing rack shading surfaces
 
 METERS = [
     "Electricity:Facility", "ElectricityPurchased:Facility", "ElectricitySurplusSold:Facility",
@@ -278,13 +283,16 @@ def prepare_baseline(idf_text: str) -> tuple[list, dict]:
     kept, seen_simctrl = [], False
     for it in items:
         if isinstance(it, IdfObject):
+            # Remove any pre-existing PV generators, inverters, load centers, or SQLite output configs
             if it.cls in PV_CLASSES or it.cls in ("output:sqlite",):
                 info["removed"].append(f"{it.fields[0]} {it.fields[1] if len(it.fields) > 1 else ''}")
                 continue
+            # Remove previously generated PV rack shading surfaces and duplicate meter requests
             if it.cls == "shading:building:detailed" and it.fields[1].startswith(RACK_PREFIX):
                 continue
             if it.cls == "output:meter" and it.fields[1] in METERS:
                 continue
+            # Ensure only one SimulationControl exists and configure it for full annual weather runs
             if it.cls == "simulationcontrol":
                 if seen_simctrl:
                     info["warnings"].append("Extra SimulationControl object removed (only one is allowed).")
@@ -300,8 +308,11 @@ def prepare_baseline(idf_text: str) -> tuple[list, dict]:
                     "Run Simulation for Weather File Run Periods",
                     "Do HVAC Sizing Simulation for Sizing Periods",
                     "Maximum Number of HVAC Sizing Simulation Passes"])
+            # Warn if building north axis is rotated, since rack azimuths are relative to building coordinates
             if it.cls == "building" and len(it.fields) > 2 and it.fields[2] not in ("", "0", "-0"):
                 info["warnings"].append("Building north axis is not 0: rack azimuth is relative to building axes.")
+            
+            # Extract 3D vertex coordinates (fields 12+) for all exterior roof surfaces
             if (it.cls == "buildingsurface:detailed" and len(it.fields) > 11
                     and it.fields[2].lower() == "roof" and it.fields[6].lower() == "outdoors"):
                 xyz = [float(v) for v in it.fields[12:] if v != ""]
@@ -310,6 +321,8 @@ def prepare_baseline(idf_text: str) -> tuple[list, dict]:
         kept.append(it)
     if not info["roof_surfaces"]:
         raise ValueError("No outdoor roof surfaces found in the IDF.")
+    
+    # Append standardized SQLite and timestep meter outputs required for post-processing
     kept.append("\n\n! ---- Outputs added by pv_sweep.py ----\n")
     kept.append(IdfObject.build("Output:SQLite", ["SimpleAndTabular"]))
     for m in METERS:
@@ -338,13 +351,17 @@ def rack_rows(roof: dict, area: float, tilt: float, az: float,
     ymin, ymax = min(p[1] for p in pts), max(p[1] for p in pts)
     z0 = max(p[2] for p in pts) + standoff
     cx, cy = (xmin + xmax) / 2, (ymin + ymax) / 2
+    # Unit vectors in the XY plane: 'f' = panel facing direction, 'w' = along-row width direction
     a = math.radians(az)
     f = (math.sin(a), math.cos(a))      # horizontal facing direction
     w = (-f[1], f[0])                   # along-row direction (to the viewer's right)
+    # Project roof bounding-box corners onto (f, w) axes to find usable width and depth inside setbacks
     corners = [(xmin, ymin), (xmin, ymax), (xmax, ymin), (xmax, ymax)]
     ext_f = max(abs((x - cx) * f[0] + (y - cy) * f[1]) for x, y in corners) * 2
     ext_w = max(abs((x - cx) * w[0] + (y - cy) * w[1]) for x, y in corners) * 2
     width, depth = ext_w - 2 * setback, ext_f - 2 * setback
+    
+    # Determine row count, sloped collector length, and row-to-row pitch
     b = math.radians(tilt)
     rows = max(1, math.ceil(area / (width * max_slope_len)))
     slope = area / (rows * width)
@@ -357,6 +374,7 @@ def rack_rows(roof: dict, area: float, tilt: float, az: float,
     def P(s, t, z):
         return (round(cx + f[0] * s + w[0] * t, 4), round(cy + f[1] * s + w[1] * t, 4), round(z, 4))
 
+    # Build 4-vertex rectangles ordered counter-clockwise when viewed from above/front
     out = []
     for i in range(rows):
         s_front = depth / 2 - i * pitch
@@ -375,6 +393,8 @@ def rack_rows(roof: dict, area: float, tilt: float, az: float,
 
 
 # ---- PV object generation ---------------------------------------------------
+# Maps allowed EnergyPlus Heat Transfer Integration Modes to each (model, mount) combination.
+# Note: 'simple' PV models in EnergyPlus only support 'Decoupled' thermal behavior, whereas 'onediode' also supports dynamic thermal capacitance via 'DecoupledUllebergDynamic'.
 VALID_HT = {
     ("simple", "roof"): {"Decoupled"},
     ("simple", "rack"): {"Decoupled"},
@@ -384,6 +404,11 @@ VALID_HT = {
 
 
 def onediode_perf(name: str, m: dict) -> IdfObject:
+    """
+    Constructs a PhotovoltaicPerformance:EquivalentOne-Diode IDF object from a module dictionary.
+    Maps electrical I-V curve parameters (Isc, Voc, Imp, Vmp), temperature coefficients,
+    NOCT ratings, and thermal loss/capacitance properties into EnergyPlus field order.
+    """
     vals = [name, m["cell_type"], m["cells_series"], m["area_m2"], m["tau_alpha"], m["bandgap"],
             m["r_shunt"], m["isc"], m["voc"], m["t_ref"], m["g_ref"], m["imp"], m["vmp"],
             m["alpha_isc"], m["beta_voc"], m["noct_tamb"], m["noct_tcell"], m["noct_g"],
@@ -401,6 +426,15 @@ def onediode_perf(name: str, m: dict) -> IdfObject:
 
 
 def scenario_objects(sc: Scenario, roof: dict) -> list:
+    """
+    Generates all EnergyPlus IDF objects required to simulate a single PV scenario:
+      1. Validates mount type, performance model, and heat transfer mode compatibility.
+      2. Resolves collector surfaces (either existing roof surfaces or generated rack shading geometry).
+      3. Builds the PV performance object (Simple or EquivalentOne-Diode) and individual Generator:Photovoltaic objects.
+      4. Wires all generators into an ElectricLoadCenter (Generators list, Simple Inverter, and DC Distribution).
+    Also populates sc.pv_area_m2, sc.rated_kw, and sc.layout_note in place for reporting.
+    """
+    # 1. Validate scenario parameters against EnergyPlus modeling rules
     if sc.mount not in ("roof", "rack"):
         raise ValueError(f"mount must be roof or rack, got {sc.mount!r}")
     if sc.model not in ("simple", "onediode"):
@@ -408,9 +442,12 @@ def scenario_objects(sc: Scenario, roof: dict) -> list:
     if sc.heat_transfer not in VALID_HT[(sc.model, sc.mount)]:
         raise ValueError(f"heat_transfer {sc.heat_transfer!r} not valid for {sc.model}/{sc.mount}; "
                          f"use one of {sorted(VALID_HT[(sc.model, sc.mount)])}")
+
     objs: list = [f"\n! ---- PV system for scenario: {sc.name} ----\n"]
     hosts: list[tuple[str, float]] = []           # (surface name, gross area)
+    # 2. Resolve host surfaces (tilted shading racks vs. existing roof polygons)
     if sc.mount == "rack":
+        # Determine required total rack footprint from discrete module count or explicit area
         if sc.model == "onediode":
             mod = MODULES[sc.module]
             target_area = sc.n_modules * mod["area_m2"]
@@ -420,20 +457,25 @@ def scenario_objects(sc: Scenario, roof: dict) -> list:
         sc.layout_note = note
         per_row_modules = None
         if sc.model == "onediode":
+            # Distribute discrete modules as evenly as possible across the generated rack rows
             per_row_modules = [sc.n_modules // len(rows) + (1 if i < sc.n_modules % len(rows) else 0)
                                for i in range(len(rows))]
+        # Emit a Shading:Building:Detailed surface for each rack row so EnergyPlus tracks solar incidence
         for i, verts in enumerate(rows):
             nm = f"{RACK_PREFIX}{i + 1}"
             flat = [c for v in verts for c in v]
             objs.append(IdfObject.build("Shading:Building:Detailed", [nm, "", 4] + flat))
             hosts.append((nm, polygon_area(verts)))
     else:
+        # Flush-mounted roof option: attach panels directly to every exterior roof surface
         for nm, verts in roof.items():
             hosts.append((nm, polygon_area(verts)))
         sc.layout_note = f"{len(hosts)} roof surfaces, {sc.coverage:.0%} covered"
 
+    # 3. Build the PV performance object and calculate generator sizing per host surface
     gens, total_area, total_w = [], 0.0, 0.0
     if sc.model == "simple":
+        # Racks are sized to exact target area (100% active); roof mounts use coverage fraction
         frac = 1.0 if sc.mount == "rack" else sc.coverage
         objs.append(IdfObject.build("PhotovoltaicPerformance:Simple",
                                     ["PVPerf", frac, "Fixed", sc.efficiency],
@@ -441,16 +483,19 @@ def scenario_objects(sc: Scenario, roof: dict) -> list:
                                      "Conversion Efficiency Input Mode", "Value for Cell Efficiency if Fixed"]))
         for i, (srf, area) in enumerate(hosts):
             a_act = area * frac
+            # Rated DC power (W) = active area (m2) * efficiency * 1000 W/m2 STC irradiance
             gens.append((f"PV_{i + 1}", srf, 1, a_act * sc.efficiency * 1000.0))
             total_area += a_act
     else:
+        # Detailed single-diode model: size each surface by integer module count
         mod = MODULES[sc.module]
         objs.append(onediode_perf("PVPerf", mod))
-        p_mod = mod["imp"] * mod["vmp"]
+        p_mod = mod["imp"] * mod["vmp"] #Nameplate DC power per module at STC (W)
         for i, (srf, area) in enumerate(hosts):
             if sc.mount == "rack":
                 n = per_row_modules[i]
             else:
+                # Floor division ensures modules never exceed the allowed roof coverage fraction
                 n = int(math.floor(sc.coverage * area / mod["area_m2"] + 1e-9))
             if n < 1:
                 continue
