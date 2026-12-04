@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+"""
+pv_sweep.py - Run rooftop solar PV scenarios through EnergyPlus, compare them with the milestone 4
+baseline in an Excel workbook (Baseline_Calcs.xlsx format), and export one design as an ECM package.
+
+    python pv_sweep.py --idf Baseline4.idf --epw CAN_NT_Yellowknife.AP.719360_TMYx.2011-2025.epw
+
+Options:
+    --baseline-idf FILE   compare against this model instead of --idf (e.g. --idf "milestone4_ECM 1.idf"
+                          --baseline-idf Baseline4.idf to stack PV on ECM 1 and still compare with the baseline)
+    --ecm-scenario NAME   scenario exported as an ECM package (default "Roof 85% cover, eff 18%"; 'none' to skip)
+    --ecm-number N        package label: 'ECM Package N/milestone4_ECM N.*' (default PV)
+    --ecm-prefix TEXT     file name prefix (default milestone4_ECM)
+    --scenarios CSV       your own scenario list;  --list  preview scenarios;  --jobs N  parallel runs
+    --energyplus PATH     EnergyPlus executable if it is not found automatically
+"""
 
 from __future__ import annotations
 
@@ -29,28 +44,30 @@ except ImportError:  # pragma: no cover
 # 1. ASSUMPTIONS - edit here (they are also editable later in the workbook)
 # =============================================================================
 # Each entry: key -> (value, unit, description, citation IDs [see CITATIONS])
+# Values match the group's Baseline_Calcs.xlsx (milestone 4 baseline) so every ECM is costed the same way.
 ASSUMPTIONS = {
-    "elec_rate": (0.3538, "$/kWh",
-                  "Yellowknife all-in residential electricity rate, before the Feb-2026 increase", "[1]"),
-    "customer_charge": (0.00, "$/month",
-                        "Fixed monthly customer charge. 0 because the all-in rate already folds in "
-                        "fixed charges; the separate charge is $18/month if you prefer to split it out.",
-                        "[1], [2]"),
-    "export_credit": (0.3538, "$/kWh",
-                      "Value of each kWh of surplus electricity exported to the grid "
-                      "(net metering at the retail rate)", "[1]"),
+    "elec_rate": (0.374, "$/kWh",
+                  "Electricity energy charge", "[1]"),
+    "customer_charge": (19.96, "$/month",
+                        "Fixed monthly electricity charge", "[1]"),
+    "export_credit": (0.374, "$/kWh",
+                      "Value of each kWh of surplus PV electricity exported to the grid "
+                      "(net metering at the retail rate)", "Modelling choice"),
     "annual_credit_cap": ("Yes", "Yes/No",
-                          "Yearly electricity cost cannot go below $0 (unused export credit is forfeited). "
-                          "No = exports can earn net revenue.", "Modelling choice"),
-    "propane_price": (1.08, "$/L",
-                      "Residential heating propane price (Whitehorse, used as proxy for Yellowknife)", "[3]"),
-    "propane_mj_per_l": (25.31, "MJ/L",
-                         "Propane energy content (higher heating value)", "[4]"),
-    "grid_ef": (0.18, "kg CO2e/kWh",
-                "NWT grid electricity emission intensity", "[5]"),
+                          "Yearly electricity energy charge cannot go below $0 (unused export credit is "
+                          "forfeited); the fixed monthly charge is always paid. No = exports can earn net revenue.",
+                          "Modelling choice"),
+    "propane_price": (0.945, "$/L",
+                      "Propane price", "[1]"),
+    "propane_kwh_per_l": (7.03, "kWh/L",
+                          "Propane energy content", "[2]"),
+    "furnace_eff": (0.95, "-",
+                    "Propane furnace efficiency (converts ideal-loads heating delivered into propane burned)",
+                    "Baseline_Calcs.xlsx"),
+    "grid_ef": (0.490, "kg CO2e/kWh",
+                "Grid electricity emission factor", "[1]"),
     "propane_ef": (1.544, "kg CO2e/L",
-                   "Propane combustion, residential: 1,515 g CO2 + 0.027 g CH4 + 0.108 g N2O per litre, "
-                   "converted with AR5 GWPs (CH4 28, N2O 265)", "[6]"),
+                   "Propane combustion emission factor", "[1], [3]"),
     "credit_exports_ghg": ("Yes", "Yes/No",
                            "Exported PV electricity counts as displacing grid emissions "
                            "(Yes = GHG on net grid electricity; No = GHG on purchased electricity only)",
@@ -59,43 +76,28 @@ ASSUMPTIONS = {
 
 # Numbered sources shown on the "Notes & Citations" sheet.
 CITATIONS = [
-    ("[1]", "Electricity rate 35.38 c/kWh (Yellowknife all-in, before 2026 increase)",
-     "Cabin Radio, \"Wait, the bad news got less bad: your YK power rate hike might be 17%\". NTPC figure: "
-     "cost of power for a Yellowknife resident 35.38 c/kWh before the proposed increase.",
-     "https://cabinradio.ca/210157/news/yellowknife/wait-the-bad-news-got-less-bad-your-yk-power-rate-hike-might-be-17/"),
-    ("[2]", "Customer charge $18.00/month",
-     "Canada Energy Regulator, Canadian Residential Electricity Bill - Northwest Territories "
-     "(NWT utilities charge an $18.00 monthly customer charge).",
-     "https://www.cer-rec.gc.ca/en/data-analysis/energy-commodities/electricity/report/canadian-residential-electricity-bill/northwest-territories.html"),
-    ("[3]", "Propane $1.08/L",
-     "Yukon Bureau of Statistics, Yukon Fuel Price Survey, December 2024: Whitehorse propane "
-     "(home heating) 108.0 c/L, including taxes.",
-     "https://yukon.ca/sites/default/files/2024-12/fin-yukon-fuel-price-survey-december-2024.pdf"),
-    ("[4]", "Propane 25.31 MJ/L",
-     "Statistics Canada, Report on Energy Supply and Demand in Canada - Energy conversion factors "
-     "(propane 25.31 TJ per megalitre).",
-     "https://www150.statcan.gc.ca/n1/pub/57-003-x/2022001/dq-qd/dq-qd-4-eng.htm"),
-    ("[5]", "Grid emission factor 0.18 kg CO2e/kWh",
-     "Canada Energy Regulator, Provincial and Territorial Energy Profiles - Northwest Territories: "
-     "NWT electricity emissions intensity 180 g CO2e/kWh in 2020 (from ECCC National Inventory Report).",
-     "https://www.neb-one.gc.ca/nrg/ntgrtd/mrkt/nrgsstmprfls/nt-eng.html"),
-    ("[6]", "Propane emission factors (g/L)",
-     "ECCC, Emission Factors and Reference Values (Federal GHG Offset System), Table 3 - "
-     "natural gas liquids: propane, residential 1515 g CO2, 0.027 g CH4, 0.108 g N2O per litre. "
-     "GWPs from IPCC AR5 as used in Canada's NIR.",
+    ("[1]", "Electricity $0.374/kWh + $19.96/month, propane $0.945/L, grid 490 g CO2e/kWh, propane 1,544 g CO2e/L",
+     "Course slides, as recorded in the group's milestone 4 Baseline_Calcs.xlsx (Assumptions).",
+     "-"),
+    ("[2]", "Propane 7.03 kWh/L",
+     "Statistics Canada, energy conversion factors (as cited in Baseline_Calcs.xlsx).",
+     "https://www150.statcan.gc.ca/n1/pub/57-003-x/2007001/t128-eng.htm"),
+    ("[3]", "Propane emission factor breakdown",
+     "ECCC, Emission Factors and Reference Values: propane, residential 1515 g CO2, 0.027 g CH4, "
+     "0.108 g N2O per litre (= 1,544 g CO2e/L with AR5 GWPs), consistent with the course value.",
      "https://www.canada.ca/en/environment-climate-change/services/climate-change/pricing-pollution-how-it-will-work/output-based-pricing-system/federal-greenhouse-gas-offset-system/emission-factors-reference-values.html"),
-    ("[7]", "PV, inverter and load-center modelling",
+    ("[4]", "PV, inverter and load-center modelling",
      "EnergyPlus Input Output Reference and Engineering Reference (v26.1): Generator:Photovoltaic, "
      "PhotovoltaicPerformance:Simple, PhotovoltaicPerformance:EquivalentOne-Diode, "
      "ElectricLoadCenter:Inverter:Simple, ElectricLoadCenter:Distribution.",
      "https://energyplus.net/documentation"),
-    ("[8]", "One-diode module parameters (mono_400, poly_280)",
+    ("[5]", "One-diode module parameters (mono_400, poly_280)",
      "Representative datasheet values for generic 400 W mono-Si (108 half-cell) and 280 W poly-Si "
      "(60-cell) modules; not a specific product. Replace with your chosen module's datasheet.",
      "-"),
-    ("[9]", "Weather",
-     "Canadian Weather for Energy Calculations (CWEC) file for Yellowknife, as passed to the script "
-     "(file name recorded under 'Run information'). Available from climate.onebuilding.org.",
+    ("[6]", "Weather",
+     "Yellowknife TMYx weather file, as passed to the script (file name recorded under 'Run information'). "
+     "Available from climate.onebuilding.org.",
      "https://climate.onebuilding.org"),
 ]
 
@@ -274,14 +276,27 @@ METERS = [
     "ElectricityNet:Facility", "ElectricityProduced:Facility", "Photovoltaic:ElectricityProduced",
     "Propane:Facility", "Heating:EnergyTransfer", "Cooling:EnergyTransfer",
 ]
+# Ideal-loads output variables summed over all zones (the milestone 4 baseline heats and cools with
+# HVACTemplate:Zone:IdealLoadsAirSystem). Baseline_Calcs.xlsx uses the heating one for its heating energy.
+IDEAL_HEAT = "Zone Ideal Loads Supply Air Total Heating Energy"
+IDEAL_COOL = "Zone Ideal Loads Supply Air Total Cooling Energy"
+VARIABLES = [IDEAL_HEAT, IDEAL_COOL]
 
 
 def prepare_baseline(idf_text: str) -> tuple[list, dict]:
-    """Strip PV, de-duplicate SimulationControl, add outputs. Returns (items, info)."""
+    """Strip PV, de-duplicate SimulationControl, add outputs. Returns (items, info).
+    info["clean"] holds the model with only the PV objects removed (the user's own SimulationControl
+    and outputs untouched); ECM packages are built from it so they match an EP-Launch run."""
     items = parse_idf(idf_text)
-    info = {"removed": [], "warnings": [], "roof_surfaces": {}}
+    info = {"removed": [], "warnings": [], "roof_surfaces": {}, "clean": []}
     kept, seen_simctrl = [], False
     for it in items:
+        # Clean copy for ECM packages: drop PV / load-center objects and old rack surfaces only
+        if not (isinstance(it, IdfObject) and (it.cls in PV_CLASSES or (
+                it.cls == "shading:building:detailed" and it.fields[1].startswith(RACK_PREFIX)))):
+            if not (isinstance(it, IdfObject) and it.cls == "simulationcontrol" and
+                    any(isinstance(c, IdfObject) and c.cls == "simulationcontrol" for c in info["clean"])):
+                info["clean"].append(it)
         if isinstance(it, IdfObject):
             # Remove any pre-existing PV generators, inverters, load centers, or SQLite output configs
             if it.cls in PV_CLASSES or it.cls in ("output:sqlite",):
@@ -291,6 +306,9 @@ def prepare_baseline(idf_text: str) -> tuple[list, dict]:
             if it.cls == "shading:building:detailed" and it.fields[1].startswith(RACK_PREFIX):
                 continue
             if it.cls == "output:meter" and it.fields[1] in METERS:
+                continue
+            if (it.cls == "output:variable" and len(it.fields) > 3 and it.fields[2] in VARIABLES
+                    and it.fields[3].lower() in ("timestep", "detailed")):
                 continue
             # Ensure only one SimulationControl exists and configure it for full annual weather runs
             if it.cls == "simulationcontrol":
@@ -327,6 +345,8 @@ def prepare_baseline(idf_text: str) -> tuple[list, dict]:
     kept.append(IdfObject.build("Output:SQLite", ["SimpleAndTabular"]))
     for m in METERS:
         kept.append(IdfObject.build("Output:Meter", [m, "Timestep"]))
+    for v in VARIABLES:
+        kept.append(IdfObject.build("Output:Variable", ["*", v, "Timestep"]))
     return kept, info
 
 
@@ -547,16 +567,19 @@ def find_energyplus(user_path: str | None) -> str:
         for pat in ("EnergyPlus*/energyplus", "EnergyPlus*/energyplus.exe", "EnergyPlusV*/energyplus.exe"):
             cands += sorted(str(p) for p in Path(root).glob(pat))
     for c in cands:
-        if c and Path(c).is_file():
-            return c
+        if c and Path(c).expanduser().is_file():
+            return str(Path(c).expanduser().resolve())
     sys.exit("Could not find EnergyPlus. Pass --energyplus /path/to/energyplus")
 
 
 def run_one(exe: str, idf_text: str, epw: Path, rundir: Path) -> dict:
+    rundir = rundir.resolve()  # absolute: EnergyPlus runs with this folder as its working directory
     rundir.mkdir(parents=True, exist_ok=True)
     (rundir / "in.idf").write_text(idf_text, encoding="utf-8")
-    proc = subprocess.run([exe, "-w", str(epw), "-d", str(rundir), str(rundir / "in.idf")],
-                          capture_output=True, text=True)
+    # -x runs ExpandObjects first, needed for the HVACTemplate objects in the milestone 4 models
+    # cwd=rundir: ExpandObjects writes scratch files to the working folder, so parallel runs need their own
+    proc = subprocess.run([exe, "-x", "-w", str(epw), "-d", str(rundir), str(rundir / "in.idf")],
+                          capture_output=True, text=True, cwd=str(rundir))
     err = (rundir / "eplusout.err").read_text(errors="replace") if (rundir / "eplusout.err").exists() else ""
     ok = proc.returncode == 0 and "EnergyPlus Completed Successfully" in err
     severe = [ln.strip() for ln in err.splitlines() if "** Severe  **" in ln or "**  Fatal  **" in ln]
@@ -574,32 +597,50 @@ def read_results(sql: Path) -> dict:
     con = sqlite3.connect(str(sql))
     # EnvironmentType = 3 filters strictly to the annual weather-file run period (excluding sizing days)
     q = """
-        SELECT rdd.Name, t.Month, t.Day, t.Hour, t.Minute, t.Interval, rd.Value
+        SELECT rdd.Name, rdd.IsMeter, t.TimeIndex, t.Month, t.Day, t.Hour, t.Minute, t.Interval, rd.Value
         FROM ReportData rd
         JOIN ReportDataDictionary rdd ON rd.ReportDataDictionaryIndex = rdd.ReportDataDictionaryIndex
         JOIN Time t ON rd.TimeIndex = t.TimeIndex
         JOIN EnvironmentPeriods ep ON t.EnvironmentPeriodIndex = ep.EnvironmentPeriodIndex
-        WHERE ep.EnvironmentType = 3 AND rdd.IsMeter = 1
+        WHERE ep.EnvironmentType = 3
           AND rdd.ReportingFrequency LIKE '%Timestep%'
     """
-    annual = {m: 0.0 for m in METERS}
-    monthly = {m: [0.0] * 12 for m in METERS}
-    peak = {m: (0.0, "") for m in METERS}
-    for name, mo, dy, hr, mi, interval, val in con.execute(q):
-        if name not in annual:
+    keys = METERS + VARIABLES
+    annual = {m: 0.0 for m in keys}
+    monthly = {m: [0.0] * 12 for m in keys}
+    # Per-timestep totals (variables are summed over zones before looking for the peak)
+    steps = {m: {} for m in keys}
+    found_vars = set()
+    for name, is_meter, ti, mo, dy, hr, mi, interval, val in con.execute(q):
+        if name not in annual or (bool(is_meter) != (name in METERS)):
             continue
+        if not is_meter:
+            found_vars.add(name)
         annual[name] += val
         monthly[name][mo - 1] += val
-        # Convert interval energy (J) to average power (W) over the timestep duration (minutes)
-        watts = val / (interval * 60.0) if interval else 0.0
-        if watts > peak[name][0]:
-            # EnergyPlus timestamps mark the end of an interval (e.g., Hour 1, Min 60 = 01:00)
-            h, m = (hr - 1, mi) if mi < 60 else (hr, 0)   # E+ stamps end of interval
-            peak[name] = (watts, f"{mo:02d}/{dy:02d} {h:02d}:{m:02d}")
+        rec = steps[name].setdefault(ti, [0.0, mo, dy, hr, mi, interval])
+        rec[0] += val
     con.close()
+    peak = {}
+    for name in keys:
+        best = (0.0, "")
+        for val, mo, dy, hr, mi, interval in steps[name].values():
+            # Convert interval energy (J) to average power (W) over the timestep duration (minutes)
+            watts = val / (interval * 60.0) if interval else 0.0
+            if watts > best[0]:
+                # EnergyPlus timestamps mark the end of an interval (e.g., Hour 1, Min 60 = 01:00)
+                h, m = (hr - 1, mi) if mi < 60 else (hr, 0)
+                best = (watts, f"{mo:02d}/{dy:02d} {h:02d}:{m:02d}")
+        peak[name] = best
+    # Heating/cooling delivered: ideal-loads variables when the model has them, else HVAC meters
+    heat_key = IDEAL_HEAT if IDEAL_HEAT in found_vars else "Heating:EnergyTransfer"
+    cool_key = IDEAL_COOL if IDEAL_COOL in found_vars else "Cooling:EnergyTransfer"
+    for alias, src in (("heat", heat_key), ("cool", cool_key)):
+        annual[alias], monthly[alias], peak[alias] = annual[src], monthly[src], peak[src]
     return {"kwh": {k: v / J_PER_KWH for k, v in annual.items()},
             "monthly_kwh": {k: [x / J_PER_KWH for x in v] for k, v in monthly.items()},
-            "peak_kw": {k: (v[0] / 1000.0, v[1]) for k, v in peak.items()}}
+            "peak_kw": {k: (v[0] / 1000.0, v[1]) for k, v in peak.items()},
+            "heat_source": heat_key}
 
 
 # =============================================================================
@@ -680,25 +721,47 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
         ("area", "Scenario", "PV module area (m2)", "v", "pv_area", FMT_1, None),
         ("kw", "Scenario", "Rated DC capacity (kW)", "v", "rated_kw", FMT_2,
          "STC rating: area x efficiency x 1 kW/m2, or modules x Vmp x Imp."),
-        ("pv", "Annual energy use", "PV AC generation (kWh/yr)", "v", "pv_ac", FMT_INT,
-         "ElectricityProduced:Facility (after inverter losses)."),
-        ("yield", "Annual energy use", "Specific yield (kWh/kWp)", "f", "=IFERROR([pv]/[kw],0)", FMT_INT, None),
-        ("elec", "Annual energy use", "Electricity use, gross (kWh/yr)", "v", "elec", FMT_INT,
-         "Electricity:Facility - all electricity the house uses, whatever its source."),
-        ("self", "Annual energy use", "PV used on site (kWh/yr)", "f", "=[pv]-[sold]", FMT_INT, None),
-        ("purch", "Annual energy use", "Grid electricity purchased (kWh/yr)", "v", "purch", FMT_INT,
-         "ElectricityPurchased:Facility"),
-        ("netgrid", "Annual energy use", "Net grid electricity (kWh/yr)", "f", "=[purch]-[sold]", FMT_INT,
-         "Purchased minus exported. Negative = net exporter over the year."),
-        ("prop", "Annual energy use", "Propane (kWh/yr)", "v", "propane", FMT_INT, "Propane:Facility (heating)"),
-        ("gross", "Annual energy use", "Total site energy, gross (kWh/yr)", "f", "=[elec]+[prop]", FMT_INT,
-         "All energy consumed on site, before subtracting PV."),
-        ("net", "Annual energy use", "Net site energy (kWh/yr)", "f", "=[netgrid]+[prop]", FMT_INT,
-         "Gross site energy minus PV generation (EnergyPlus 'Net Site Energy')."),
-        ("dnet", "Change vs baseline", "Change in net site energy (kWh/yr)", "f", "=[net]-[net@b]", FMT_INT,
+        # Same nine columns, in the same order, as the Measure table in Baseline_Calcs.xlsx
+        ("use", "ECM summary (Baseline_Calcs format)", "Annual energy use (kWh)", "f", "=[netgrid]+[heat]",
+         FMT_INT, "Electrical energy + heating energy (prop.), as in Baseline_Calcs.xlsx. "
+                  "Electrical energy is net of PV."),
+        ("eelec", "ECM summary (Baseline_Calcs format)", "Electrical energy (kWh)", "f", "=[netgrid]", FMT_INT,
+         "Net grid electricity: purchased minus PV exported. Equals Electricity:Facility when there is no PV."),
+        ("ghgkg", "ECM summary (Baseline_Calcs format)", "Annual GHG Emissions (kgCO2e)", "f", "=[eghg]+[pghg]",
+         FMT_INT, None),
+        ("ecost", "ECM summary (Baseline_Calcs format)", "Electrical Energy Costs ($)", "f",
+         f"=IF({A['annual_credit_cap']}=\"Yes\",MAX(0,[purch]*{A['elec_rate']}-[soldv]),"
+         f"[purch]*{A['elec_rate']}-[soldv])+12*{A['customer_charge']}", FMT_USD,
+         "12 x fixed charge + purchased x rate - export credit."),
+        ("pcost", "ECM summary (Baseline_Calcs format)", "Propane Energy Costs ($)", "f",
+         f"=[litres]*{A['propane_price']}", FMT_USD, None),
+        ("heat", "ECM summary (Baseline_Calcs format)", "Heating Energy (prop.) (kWh)", "v", "heat", FMT_INT,
+         "Heating delivered: Zone Ideal Loads Supply Air Total Heating Energy, summed over zones."),
+        ("helec", "ECM summary (Baseline_Calcs format)", "Heating Energy (elec.) (kWh)", "v", "helec", None,
+         "Not used for PV (no electric heating)."),
+        ("cool", "ECM summary (Baseline_Calcs format)", "Cooling Energy (kWh)", "v", "cool", FMT_INT,
+         "Cooling delivered by the ideal-loads system (not costed: the house has no cooling equipment). "
+         "Baseline_Calcs.xlsx shows '-' here."),
+        ("tcost", "ECM summary (Baseline_Calcs format)", "Total Cost ($)", "f", "=[ecost]+[pcost]", FMT_USD,
+         None),
+        ("duse", "Change vs baseline", "Change in annual energy use (kWh)", "f", "=[use]-[use@b]", FMT_INT,
          "Negative = less energy than baseline."),
-        ("dnetp", "Change vs baseline", "Change in net site energy (%)", "f", "=IFERROR([dnet]/[net@b],0)",
+        ("dusep", "Change vs baseline", "Change in annual energy use (%)", "f", "=IFERROR([duse]/[use@b],0)",
          FMT_PCT, None),
+        ("save", "Change vs baseline", "Cost savings ($/yr)", "f", "=[tcost@b]-[tcost]", FMT_USD, None),
+        ("dghg", "Change vs baseline", "GHG reduction (kgCO2e/yr)", "f", "=[ghgkg@b]-[ghgkg]", FMT_INT, None),
+        ("dghgp", "Change vs baseline", "GHG reduction (%)", "f", "=IFERROR([dghg]/[ghgkg@b],0)", FMT_PCT,
+         None),
+        ("pv", "Electricity detail", "PV AC generation (kWh/yr)", "v", "pv_ac", FMT_INT,
+         "ElectricityProduced:Facility (after inverter losses)."),
+        ("yield", "Electricity detail", "Specific yield (kWh/kWp)", "f", "=IFERROR([pv]/[kw],0)", FMT_INT, None),
+        ("elec", "Electricity detail", "Electricity use, gross (kWh/yr)", "v", "elec", FMT_INT,
+         "Electricity:Facility - all electricity the house uses, whatever its source."),
+        ("self", "Electricity detail", "PV used on site (kWh/yr)", "f", "=[pv]-[sold]", FMT_INT, None),
+        ("purch", "Electricity detail", "Grid electricity purchased (kWh/yr)", "v", "purch", FMT_INT,
+         "ElectricityPurchased:Facility"),
+        ("netgrid", "Electricity detail", "Net grid electricity (kWh/yr)", "f", "=[purch]-[sold]", FMT_INT,
+         "Purchased minus exported. Negative = net exporter over the year."),
         ("sold", "Electricity surplus for exportation", "Surplus electricity exported (kWh/yr)", "v", "sold",
          FMT_INT, "ElectricitySurplusSold:Facility - PV output not used in the house at that moment."),
         ("soldp", "Electricity surplus for exportation", "Share of PV generation exported (%)", "f",
@@ -707,35 +770,20 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
          f"=[sold]*{A['export_credit']}", FMT_USD, "Before the annual credit cap is applied."),
         ("pkexp", "Electricity surplus for exportation", "Peak export to grid (kW)", "v", "pk_export", FMT_2,
          None),
-        ("litres", "Annual energy cost", "Propane volume (L/yr)", "f", f"=[prop]*3.6/{A['propane_mj_per_l']}",
+        ("litres", "Heating & cooling detail", "Propane used (L/yr)", "f",
+         f"=[heat]/{A['propane_kwh_per_l']}/{A['furnace_eff']}", FMT_INT,
+         "Heating delivered / energy content / furnace efficiency, as in Baseline_Calcs.xlsx."),
+        ("dheat", "Heating & cooling detail", "Change in heating vs baseline (kWh/yr)", "f", "=[heat]-[heat@b]",
          FMT_INT, None),
-        ("ecost", "Annual energy cost", "Electricity cost ($/yr)", "f",
-         f"=IF({A['annual_credit_cap']}=\"Yes\",MAX(0,[purch]*{A['elec_rate']}-[soldv]),"
-         f"[purch]*{A['elec_rate']}-[soldv])+12*{A['customer_charge']}", FMT_USD,
-         "Purchased x rate - export credit + 12 x customer charge."),
-        ("pcost", "Annual energy cost", "Propane / other fuels cost ($/yr)", "f",
-         f"=[litres]*{A['propane_price']}", FMT_USD, None),
-        ("tcost", "Annual energy cost", "Total energy cost ($/yr)", "f", "=[ecost]+[pcost]", FMT_USD, None),
-        ("save", "Annual energy cost", "Cost savings vs baseline ($/yr)", "f", "=[tcost@b]-[tcost]", FMT_USD,
-         None),
-        ("eghg", "Annual GHG", "Electricity GHG (kg CO2e/yr)", "f",
+        ("dcool", "Heating & cooling detail", "Change in cooling vs baseline (kWh/yr)", "f", "=[cool]-[cool@b]",
+         FMT_INT, None),
+        ("eghg", "GHG detail", "Electricity GHG (kg CO2e/yr)", "f",
          f"=IF({A['credit_exports_ghg']}=\"Yes\",[netgrid],[purch])*{A['grid_ef']}", FMT_INT, None),
-        ("pghg", "Annual GHG", "Propane GHG (kg CO2e/yr)", "f", f"=[litres]*{A['propane_ef']}", FMT_INT, None),
-        ("ghg", "Annual GHG", "Total GHG (t CO2e/yr)", "f", "=([eghg]+[pghg])/1000", FMT_2, None),
-        ("dghg", "Annual GHG", "GHG reduction vs baseline (t CO2e/yr)", "f", "=[ghg@b]-[ghg]", FMT_2, None),
-        ("dghgp", "Annual GHG", "GHG reduction vs baseline (%)", "f", "=IFERROR([dghg]/[ghg@b],0)", FMT_PCT,
-         None),
-        ("heat", "Heating & cooling", "Heating delivered (kWh/yr)", "v", "heat", FMT_INT,
-         "Heating:EnergyTransfer"),
-        ("dheat", "Heating & cooling", "Change in heating vs baseline (kWh/yr)", "f", "=[heat]-[heat@b]",
-         FMT_INT, None),
-        ("cool", "Heating & cooling", "Cooling delivered (kWh/yr)", "v", "cool", FMT_INT,
-         "Cooling:EnergyTransfer (the model has no cooling equipment, so 0)."),
-        ("dcool", "Heating & cooling", "Change in cooling vs baseline (kWh/yr)", "f", "=[cool]-[cool@b]",
-         FMT_INT, None),
+        ("pghg", "GHG detail", "Propane GHG (kg CO2e/yr)", "f", f"=[litres]*{A['propane_ef']}", FMT_INT, None),
         ("pkh", "Peaks", "Peak heating (kW)", "v", "pk_heat", FMT_2, None),
         ("pkht", "Peaks", "Peak heating time (mm/dd hh:mm)", "v", "pk_heat_t", None, None),
         ("pkc", "Peaks", "Peak cooling (kW)", "v", "pk_cool", FMT_2, None),
+        ("pkct", "Peaks", "Peak cooling time (mm/dd hh:mm)", "v", "pk_cool_t", None, None),
         ("pke", "Peaks", "Peak building electricity demand (kW)", "v", "pk_elec", FMT_2, "Electricity:Facility"),
         ("pket", "Peaks", "Peak electricity time (mm/dd hh:mm)", "v", "pk_elec_t", None, None),
         ("pkg", "Peaks", "Peak grid electricity draw (kW)", "v", "pk_grid", FMT_2,
@@ -799,7 +847,8 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     for title, key in [("PV AC generation (kWh)", "pv"),
                        ("Surplus electricity exported (kWh)", "sold"),
                        ("Grid electricity purchased (kWh)", "purch"),
-                       ("Heating delivered (kWh)", "heat")]:
+                       ("Heating delivered (kWh)", "heat"),
+                       ("Cooling delivered (kWh)", "cool")]:
         wm.cell(row=r, column=1, value=title).font = Font(name=FONT, bold=True, size=11)
         r += 1
         for c, h in enumerate(["Scenario"] + months + ["Year"], 1):
@@ -843,27 +892,33 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     r += 2
     wn.cell(row=r, column=1, value="Method notes").font = Font(name=FONT, bold=True, size=11)
     notes = [
-        "Baseline = the input model with every PV, inverter and electric load center object removed.",
-        "Each scenario adds one PV system: generators, a PV performance object, a simple inverter and a "
-        "DC load center with inverter [7].",
+        "Baseline = the baseline IDF with every PV, inverter and electric load center object removed "
+        "(the milestone 4 baseline has none, so it is run as-is). Its row reproduces Baseline_Calcs.xlsx.",
+        "Each scenario adds one PV system to the model: generators, a PV performance object, a simple "
+        "inverter and a DC load center with inverter [4].",
+        "Heating Energy (prop.) = Zone Ideal Loads Supply Air Total Heating Energy summed over all zones "
+        "(heat delivered, as in Baseline_Calcs.xlsx). Propane used = heating / 7.03 kWh/L / 95% furnace "
+        "efficiency.",
+        "Annual energy use = electrical energy + heating energy (prop.), the Baseline_Calcs.xlsx definition. "
+        "For PV scenarios electrical energy is net grid electricity (purchased minus exported).",
+        "Cooling energy is what the ideal-loads system delivered (25 C setpoint). The house has no cooling "
+        "equipment, so it is reported but not costed, matching the '-' in Baseline_Calcs.xlsx.",
         "Roof mount: PV lies flat on the existing roof surfaces; 'coverage' is the fraction of each roof "
         "surface covered by modules. 'Decoupled' mode: the PV has no thermal effect on the roof.",
         "Rack mount: tilted rows of panels are modelled as shading surfaces 0.3 m above the roof, "
         "0.2 m in from the edges. They shade the roof (changing heating) and each other (row-to-row shading).",
         "Simple model: output = irradiance x area x fixed module efficiency x inverter efficiency; "
         "no temperature losses. 1-diode model: computes cell temperature and voltage/current from module "
-        "datasheet values [8], so it captures temperature and low-light effects.",
-        "Energy figures are site energy from EnergyPlus timestep meters over the weather-file run period. "
+        "datasheet values [5], so it captures temperature and low-light effects.",
+        "Energy figures come from EnergyPlus timestep output over the weather-file run period. "
         "kWh = J / 3,600,000.",
         "Surplus electricity for exportation = PV output that exceeds the house's demand in the same "
         "timestep (ElectricitySurplusSold:Facility).",
         "Peaks are the highest single-timestep (10-minute) average rate in the year.",
-        "Heating/cooling delivered = Heating:EnergyTransfer / Cooling:EnergyTransfer meters (energy the "
-        "HVAC delivered to the zones). The model has heating only, so cooling is 0.",
-        "Electricity cost = purchased x rate - exported x export credit (+ customer charge), floored at $0 "
-        "per year when the annual credit cap is 'Yes'.",
-        "GHG = electricity x grid factor + propane litres x propane factor. With 'credit exports' = Yes the "
-        "grid factor applies to net grid electricity, so exports offset purchases.",
+        "Electrical energy costs = 12 x fixed charge + purchased x rate - exported x export credit, with the "
+        "energy part floored at $0 per year when the annual credit cap is 'Yes'.",
+        "GHG (kg CO2e) = electricity x grid factor + propane litres x propane factor. With 'credit exports' = "
+        "Yes the grid factor applies to net grid electricity, so exports offset purchases.",
         "Limitations: EnergyPlus does not model snow cover on PV, so winter output at 62 N is likely "
         "overstated. The roof surfaces are non-convex, so shading from racks onto them is approximate.",
     ]
@@ -878,8 +933,9 @@ def build_workbook(rows: list[dict], monthly: list[dict], log: list[dict], out: 
     # 3. Simulation provenance metadata (input IDF, weather file, EnergyPlus binary, and timestamp)
     r += 2
     wn.cell(row=r, column=1, value="Run information").font = Font(name=FONT, bold=True, size=11)
-    for k, v in [("Input IDF", meta["idf"]), ("Weather file", meta["epw"]), ("EnergyPlus", meta["exe"]),
-                 ("Run date", meta["date"])]:
+    for k, v in [("Baseline IDF", meta.get("baseline_idf", meta["idf"])), ("PV added to IDF", meta["idf"]),
+                 ("Weather file", meta["epw"]), ("EnergyPlus", meta["exe"]),
+                 ("ECM package", meta.get("ecm", "-")), ("Run date", meta["date"])]:
         r += 1
         wn.cell(row=r, column=1, value=k).font = BOLD
         wn.cell(row=r, column=2, value=v).font = NORMAL
@@ -1148,6 +1204,42 @@ def write_cached_values(wb, path: Path) -> int:
 
 
 # =============================================================================
+# 7c. ECM PACKAGE (same files as an EP-Launch run, e.g. "ECM Package 1/milestone4_ECM 1.*")
+# =============================================================================
+def make_ecm_package(exe: str, idf_text: str, epw: Path, pkg_dir: Path, run_name: str) -> dict:
+    """Write <run_name>.idf into pkg_dir and run it the way EP-Launch does, so the folder holds
+    <run_name>.idf/.csv/.err/.eso/.eio/.expidf/.svg/... and <run_name>Table.html."""
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    idf_path = pkg_dir / f"{run_name}.idf"
+    idf_path.write_text(idf_text, encoding="utf-8")
+    # -x ExpandObjects, -r ReadVarsESO (.csv), -s C + -p <name>: EP-Launch style file names
+    proc = subprocess.run([exe, "-x", "-r", "-s", "C", "-p", run_name, "-w", str(epw), "-d", str(pkg_dir),
+                           str(idf_path)], capture_output=True, text=True, cwd=str(pkg_dir))
+    err_file = pkg_dir / f"{run_name}.err"
+    err = err_file.read_text(errors="replace") if err_file.exists() else ""
+    ok = proc.returncode == 0 and "EnergyPlus Completed Successfully" in err
+    # EP-Launch names the table "...Table.html" and does not keep the ".end" marker file
+    for ext in (".htm", ".html"):
+        t = pkg_dir / f"{run_name}Table{ext}"
+        if t.exists() and ext == ".htm":
+            os.replace(t, pkg_dir / f"{run_name}Table.html")
+    end = pkg_dir / f"{run_name}.end"
+    if end.exists():
+        end.unlink()
+    # HVAC diagram (.svg), drawn by EnergyPlus's HVAC-Diagram post-processor from the .bnd file
+    bnd = pkg_dir / f"{run_name}.bnd"
+    post = Path(exe).resolve().parent / "PostProcess"
+    hvac = next((p for p in (post / "HVAC-Diagram.exe", post / "HVAC-Diagram") if p.exists()), None)
+    if bnd.exists() and hvac:
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(bnd, Path(tmp) / "eplusout.bnd")
+            subprocess.run([str(hvac)], cwd=tmp, capture_output=True)
+            if (Path(tmp) / "eplusout.svg").exists():
+                shutil.copy(Path(tmp) / "eplusout.svg", pkg_dir / f"{run_name}.svg")
+    return {"ok": ok, "dir": pkg_dir, "files": sorted(p.name for p in pkg_dir.iterdir())}
+
+
+# =============================================================================
 # 8. MAIN
 # =============================================================================
 def main():
@@ -1156,7 +1248,10 @@ def main():
     """
     # 1. Parse command-line flags for input IDF/EPW files, parallelism, and output paths
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--idf", required=True, type=Path)
+    ap.add_argument("--idf", required=True, type=Path,
+                    help="Model the PV is added to (e.g. milestone4_Baseline.idf, or an ECM model to stack PV on)")
+    ap.add_argument("--baseline-idf", type=Path,
+                    help="Reference model for the 'vs baseline' columns, if different from --idf")
     ap.add_argument("--epw", type=Path)
     ap.add_argument("--out", type=Path, default=Path("pv_results.xlsx"))
     ap.add_argument("--energyplus")
@@ -1165,6 +1260,12 @@ def main():
     ap.add_argument("--workdir", type=Path, help="Where run folders go (default: a temp folder)")
     ap.add_argument("--keep-runs", action="store_true")
     ap.add_argument("--list", action="store_true", help="Print scenarios and exit")
+    # ECM package: the chosen PV design run as its own EP-Launch-style output folder
+    ap.add_argument("--ecm-scenario", default="Roof 85% cover, eff 18%",
+                    help="Scenario name to export as an ECM package ('none' to skip)")
+    ap.add_argument("--ecm-number", default="PV", help="Package number/label, e.g. 2 -> 'ECM Package 2'")
+    ap.add_argument("--ecm-prefix", default="milestone4_ECM",
+                    help="File name prefix, e.g. milestone4_ECM -> 'milestone4_ECM 2.idf'")
     args = ap.parse_args()
 
     # 2. Load scenarios and strip any existing PV/load-center objects to build the baseline IDF
@@ -1178,7 +1279,13 @@ def main():
         print(f"Removed {len(info['removed'])} PV / load-center / output objects for the baseline.")
 
     # 3. Assemble (name, Scenario, idf_text) job tuples; skip scenarios that fail geometry/parameter checks
-    jobs = [("Baseline (no PV)", None, write_idf(base_items))]
+    # Row 0 is always the reference baseline; with --baseline-idf the PV host model gets its own row.
+    if args.baseline_idf and args.baseline_idf.resolve() != args.idf.resolve():
+        ref_items, _ = prepare_baseline(args.baseline_idf.read_text(encoding="utf-8", errors="replace"))
+        jobs = [("Baseline (no PV)", None, write_idf(ref_items)),
+                (f"{args.idf.stem} (no PV)", None, write_idf(base_items))]
+    else:
+        jobs = [("Baseline (no PV)", None, write_idf(base_items))]
     for sc in scenarios:
         try:
             objs = scenario_objects(sc, info["roof_surfaces"])
@@ -1192,6 +1299,13 @@ def main():
         for name, sc, _ in jobs:
             print(f"- {name}" + (f"  [{sc.rated_kw:.2f} kW, {sc.pv_area_m2:.1f} m2, {sc.layout_note}]" if sc else ""))
         return
+
+    ecm_sc = None
+    if args.ecm_scenario.lower() != "none":
+        ecm_sc = next((sc for _, sc, _ in jobs if sc and sc.name == args.ecm_scenario), None)
+        if ecm_sc is None:
+            sys.exit(f"--ecm-scenario {args.ecm_scenario!r} is not one of the scenarios. "
+                     "Use --list to see the names, or 'none' to skip the ECM package.")
 
     # 4. Validate weather file, locate EnergyPlus binary, and execute simulations in parallel
     if not args.epw:
@@ -1242,12 +1356,13 @@ def main():
             "elec": round(k["Electricity:Facility"], 1),
             "purch": round(k["ElectricityPurchased:Facility"], 1),
             "sold": round(k["ElectricitySurplusSold:Facility"], 1),
-            "propane": round(k["Propane:Facility"], 1),
-            "heat": round(k["Heating:EnergyTransfer"], 1),
-            "cool": round(k["Cooling:EnergyTransfer"], 1),
-            "pk_heat": round(pk["Heating:EnergyTransfer"][0], 3),
-            "pk_heat_t": pk["Heating:EnergyTransfer"][1] or "-",
-            "pk_cool": round(pk["Cooling:EnergyTransfer"][0], 3),
+            "heat": round(k["heat"], 1),
+            "helec": "-",
+            "cool": round(k["cool"], 1),
+            "pk_heat": round(pk["heat"][0], 3),
+            "pk_heat_t": pk["heat"][1] or "-",
+            "pk_cool": round(pk["cool"][0], 3),
+            "pk_cool_t": pk["cool"][1] or "-",
             "pk_elec": round(pk["Electricity:Facility"][0], 3),
             "pk_elec_t": pk["Electricity:Facility"][1] or "-",
             "pk_grid": round(pk["ElectricityPurchased:Facility"][0], 3),
@@ -1256,11 +1371,25 @@ def main():
         rows.append(row)
         monthly.append({"name": name, "pv": mk["ElectricityProduced:Facility"],
                         "purch": mk["ElectricityPurchased:Facility"],
-                        "sold": mk["ElectricitySurplusSold:Facility"], "heat": mk["Heating:EnergyTransfer"]})
+                        "sold": mk["ElectricitySurplusSold:Facility"], "heat": mk["heat"], "cool": mk["cool"]})
 
-    # 6. Write the multi-sheet Excel report with run provenance metadata
+    # 6. ECM package for the chosen design (full EP-Launch-style output folder next to the workbook)
+    ecm_note = "-"
+    if ecm_sc is not None:
+        run_name = f"{args.ecm_prefix} {args.ecm_number}"
+        pkg_dir = args.out.resolve().parent / f"ECM Package {args.ecm_number}"
+        pkg_text = write_idf(info["clean"] + scenario_objects(ecm_sc, info["roof_surfaces"]))
+        print(f"Building ECM package: {pkg_dir.name}/{run_name}.* ({ecm_sc.name})")
+        pkg = make_ecm_package(exe, pkg_text, args.epw.resolve(), pkg_dir, run_name)
+        ecm_note = f"{pkg_dir.name}/{run_name}.idf = {args.idf.name} + '{ecm_sc.name}'"
+        print(f"  [{'ok ' if pkg['ok'] else 'FAIL'}] {len(pkg['files'])} files in {pkg_dir}")
+        if not pkg["ok"]:
+            ecm_note += " (EnergyPlus run FAILED - see the .err file)"
+
+    # 7. Write the multi-sheet Excel report with run provenance metadata
     build_workbook(rows, monthly, log, args.out,
-                   {"idf": str(args.idf), "epw": str(args.epw), "exe": exe,
+                   {"idf": str(args.idf), "baseline_idf": str(args.baseline_idf or args.idf),
+                    "epw": str(args.epw), "exe": exe, "ecm": ecm_note,
                     "date": datetime.date.today().isoformat()})
     print(f"\nWrote {args.out}  ({len(rows)} successful runs of {len(jobs)})")
 
