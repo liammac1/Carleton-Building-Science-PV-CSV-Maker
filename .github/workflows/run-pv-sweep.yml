@@ -6,7 +6,7 @@ on:
     inputs:
       idf:
         description: "Model the PV is added to (path in the repo)"
-        default: ""milestone4_Baseline.idf""
+        default: "milestone4_Baseline.idf""
         required: true
       baseline_idf:
         description: "Baseline model for the 'vs baseline' columns. Blank = same as above"
