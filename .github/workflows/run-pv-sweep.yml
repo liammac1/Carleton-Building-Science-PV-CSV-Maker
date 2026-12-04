@@ -5,9 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       idf:
-        description: "Model file (path in the repo)"
-        default: "Baseline_PV_corrected.idf"
+        description: "Model the PV is added to (path in the repo)"
+        default: "Baseline4.idf"
         required: true
+      baseline_idf:
+        description: "Baseline model for the 'vs baseline' columns. Blank = same as above"
+        default: ""
+        required: false
       epw:
         description: "Weather file name. Leave blank to use the first .epw file in the repository"
         default: ""
@@ -16,8 +20,15 @@ on:
         description: "Optional scenario CSV (e.g. example_scenarios.csv). Blank = built-in 24-setup sweep"
         default: ""
         required: false
+      ecm_scenario:
+        description: "Scenario to export as an ECM package (exact name from the Results sheet, or none)"
+        default: "Roof 85% cover, eff 18%"
+        required: false
+      ecm_number:
+        description: "ECM package number/label (2 -> 'ECM Package 2/milestone4_ECM 2.*')"
+        default: "PV"
+        required: false
 
-# getting the energyplus framework to run the IDF
 env:
   EPLUS_VERSION: "26.1.0"
   EPLUS_URL: "https://github.com/NREL/EnergyPlus/releases/download/v26.1.0/EnergyPlus-26.1.0-6f2e40d102-Linux-Ubuntu24.04-x86_64.tar.gz"
@@ -72,25 +83,33 @@ jobs:
 
 # running the actual code
       - name: Run the sweep
+        env:
+          IN_IDF: ${{ inputs.idf }}
+          IN_BASE: ${{ inputs.baseline_idf }}
+          IN_CSV: ${{ inputs.scenarios_csv }}
+          IN_ECM: ${{ inputs.ecm_scenario }}
+          IN_ECMNUM: ${{ inputs.ecm_number }}
         run: |
           mkdir -p results
-          EXTRA=""
-          if [ -n "${{ inputs.scenarios_csv }}" ]; then EXTRA="--scenarios ${{ inputs.scenarios_csv }}"; fi
+          EXTRA=()
+          if [ -n "$IN_CSV" ]; then EXTRA+=(--scenarios "$IN_CSV"); fi
+          if [ -n "$IN_BASE" ]; then EXTRA+=(--baseline-idf "$IN_BASE"); fi
           python pv_sweep.py \
-            --idf "${{ inputs.idf }}" \
+            --idf "$IN_IDF" \
             --epw "${{ steps.weather.outputs.epw }}" \
             --energyplus ~/energyplus/energyplus \
             --out "results/pv_results_$(date +%Y-%m-%d_%H%M).xlsx" \
             --workdir runs \
             --jobs "$(nproc)" \
-            $EXTRA
+            --ecm-scenario "${IN_ECM:-none}" \
+            --ecm-number "${IN_ECMNUM:-PV}" \
+            "${EXTRA[@]}"
 
-# uploading the spreadsheet to github artifacts
-      - name: Upload spreadsheet
+      - name: Upload spreadsheet and ECM package
         uses: actions/upload-artifact@v4
         with:
           name: pv-results
-          path: results/*.xlsx
+          path: results/
 
 # ensuring that errors are visible from runs
       - name: Upload error files from failed runs
